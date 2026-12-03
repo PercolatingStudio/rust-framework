@@ -581,7 +581,10 @@ async fn make_handler_creates_a_module_without_replacing_existing_code() -> lara
     app.command("make:handler BlogPosts")
         .await
         .assert_successful()
-        .assert_error_output_contains(&format!("Handler created at `{path}`."));
+        .assert_error_output_contains(&format!("Handler created at `{path}`."))
+        .assert_error_output_contains(
+            "Declare `pub mod blog_posts;` in your handlers module (usually `src/http/handlers/mod.rs`).",
+        );
     assert_eq!(
         std::fs::read_to_string(root.join(path))?,
         "pub async fn index() -> &'static str {\n    \"Hello, world!\"\n}\n"
