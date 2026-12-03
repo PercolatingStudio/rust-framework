@@ -26,10 +26,13 @@ pub(super) struct MakeHandler {
 #[crate::console::command]
 impl MakeHandler {
     async fn handle(self, console: &mut Console) -> Result<()> {
-        let path = format!("{HANDLERS}/{}.rs", self.name);
-        write_handler(&crate::config().app.base_path, &self.name)
-            .with_context(|| format!("failed to write `{path}`"))?;
+        let name = self.name;
+        let path = format!("{HANDLERS}/{name}.rs");
+        write_handler(&crate::config().app.base_path, &name).with_context(|| format!("failed to write `{path}`"))?;
         console.success(format!("Handler created at `{path}`."));
+        console.info(format!(
+            "Declare `pub mod {name};` in your handlers module (usually `{HANDLERS}/mod.rs`)."
+        ));
         Ok(())
     }
 }
