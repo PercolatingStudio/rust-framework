@@ -9,7 +9,7 @@ use laravel::container::{Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::testing::MakesConsoleRequests;
 
-use crate::support::failure;
+use crate::support::{TempDir, failure};
 
 struct Mailer {
     from: String,
@@ -459,6 +459,7 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "mail",
         "mail:send",
         "make",
+        "make:handler",
         "make:migration",
         "migrate",
         "migrate:fresh",
@@ -508,7 +509,6 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
             || ![
                 "db",
                 "db:seed",
-                "make",
                 "make:migration",
                 "migrate",
                 "migrate:fresh",
@@ -519,6 +519,8 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
                 "queue:prune-batches",
                 "queue:retry",
                 "queue:retry-batch",
+                "schema",
+                "schema:dump",
             ]
             .contains(name)
     });
@@ -552,6 +554,7 @@ async fn builtin_arguments_are_typed_and_validated() {
         "route:list --json=yes",
         "key:generate --unknown",
         "key:generate --show=yes",
+        "make:handler",
         "serve --port=invalid",
         "serve --port=65536",
         "serve --host",
@@ -565,6 +568,99 @@ async fn builtin_arguments_are_typed_and_validated() {
         assert!(result.output().is_empty(), "{command}");
         assert!(!result.error_output().is_empty(), "{command}");
     }
+}
+
+#[tokio::test]
+async fn make_handler_creates_a_module_without_replacing_existing_code() -> laravel::Result<()> {
+    let root = TempDir::new("make-handler");
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
+        .create();
+    let path = "src/http/handlers/blog_posts.rs";
+
+    app.command("make:handler BlogPosts")
+        .await
+        .assert_successful()
+        .assert_error_output_contains(&format!("Handler created at `{path}`."));
+    assert_eq!(
+        std::fs::read_to_string(root.join(path))?,
+        "pub async fn index() -> &'static str {\n    \"Hello, world!\"\n}\n"
+    );
+    assert!(!root.join("src/http/handlers/mod.rs").exists());
+
+    root.write(path, "// edited");
+    app.command("make:handler blog_posts")
+        .await
+        .assert_failed()
+        .assert_error_output_contains(path);
+    assert_eq!(std::fs::read_to_string(root.join(path))?, "// edited");
+    Ok(())
+}
+
+#[tokio::test]
+async fn make_handler_rejects_invalid_module_names_before_writing() {
+    let root = TempDir::new("make-handler-invalid");
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
+        .create();
+
+    for name in ["../posts", "nested/posts", r"'..\posts'", "1post", "type", "Mod", "Gen"] {
+        app.command(&format!("make:handler {name}"))
+            .await
+            .assert_exit_code(2)
+            .assert_error_output_contains("a handler name");
+    }
+    assert!(!root.join("src").exists());
+}
+
+#[tokio::test]
+async fn make_handler_does_not_conflict_with_an_existing_directory_module() -> laravel::Result<()> {
+    let root = TempDir::with_files(
+        "make-handler-directory-module",
+        &[("src/http/handlers/posts/mod.rs", "// existing module")],
+    );
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
+        .create();
+
+    app.command("make:handler Posts")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("module `posts/mod.rs` already exists");
+    assert!(!root.join("src/http/handlers/posts.rs").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/http/handlers/posts/mod.rs"))?,
+        "// existing module"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn make_handler_refuses_symlinks_to_files_and_directories_outside_the_app() -> laravel::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new("make-handler-links");
+    let outside = TempDir::with_files("make-handler-outside", &[("existing.rs", "// keep")]);
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
+        .create();
+    let directory = root.join("src/http/handlers");
+    std::fs::create_dir_all(&directory)?;
+
+    let target = directory.join("existing.rs");
+    symlink(outside.join("existing.rs"), &target)?;
+    app.command("make:handler existing").await.assert_failed();
+    assert!(std::fs::symlink_metadata(&target)?.is_symlink());
+    assert_eq!(std::fs::read_to_string(outside.join("existing.rs"))?, "// keep");
+
+    std::fs::remove_file(target)?;
+    std::fs::remove_dir(&directory)?;
+    symlink(outside.as_ref(), &directory)?;
+    app.command("make:handler posts").await.assert_failed();
+    assert!(std::fs::symlink_metadata(&directory)?.is_symlink());
+    assert!(!outside.join("posts.rs").exists());
+    Ok(())
 }
 
 async fn users() -> &'static str {
