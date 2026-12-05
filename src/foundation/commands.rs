@@ -12,7 +12,7 @@ use crate::container::Registrar;
 use crate::crypt::Encrypter;
 use crate::routing::RouteInfo;
 
-mod make_handler;
+mod generators;
 
 pub(super) struct ConsoleServiceProvider;
 
@@ -23,10 +23,10 @@ impl ServiceProvider for ConsoleServiceProvider {
         let commands = app.commands();
         commands.add::<Serve>();
         commands.add::<RouteList>();
-        commands.add::<make_handler::MakeHandler>();
         commands.add::<KeyGenerate>();
         commands.add::<List>();
         commands.add::<Help>();
+        generators::register(commands);
         crate::schedule::commands::register(commands);
         crate::queue::commands::register(commands);
         crate::workflow::commands::register(commands);
