@@ -72,7 +72,7 @@ impl MakeHandler {
         ));
         if self.resource {
             console.info(format!(
-                "In your routes, import `laravel::routing::resource` and the handler module, then call `resource!({name})`."
+                "Import `laravel::routing::resource` and the handler module in your route file. Add `resource!({name});` in the function that takes `route: &mut Router`."
             ));
         }
         Ok(())
