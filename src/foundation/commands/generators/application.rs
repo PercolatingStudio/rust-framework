@@ -101,9 +101,10 @@ module_generator!(
 
 impl laravel::mail::Mailable for {{type}} {
     fn build(&self) -> laravel::Result<laravel::mail::Message> {
-        std::result::Result::Ok(laravel::mail::Message::new()
+        let message = laravel::mail::Message::new()
             .subject("{{type}}")
-            .text("Hello, world!"))
+            .text("Hello, world!");
+        std::result::Result::Ok(message)
     }
 }
 "#

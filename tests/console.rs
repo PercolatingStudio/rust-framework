@@ -831,6 +831,10 @@ async fn make_commands_scaffold_http_modules() -> laravel::Result<()> {
     for &(command, path, fragments) in cases {
         assert_scaffold(&app, &root, command, path, fragments).await?;
     }
+    app.command("make:handler NewsItems --resource")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Add `resource!(news_items);` in the function that takes `route: &mut Router`.");
     Ok(())
 }
 
