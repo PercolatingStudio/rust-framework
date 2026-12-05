@@ -743,7 +743,9 @@ impl ApplicationBuilder {
     /// The `migrate` commands run these migrations and every package's migrations, in name order.
     ///
     /// ```ignore
-    /// laravel::Application::configure().with_migrations(laravel::db::migrations!("database/migrations"));
+    /// laravel::db::migrations!(fn migrations = "database/migrations");
+    ///
+    /// laravel::Application::configure().with_migrations(migrations());
     /// ```
     #[cfg(feature = "database")]
     pub fn with_migrations(self, migrations: crate::db::Migrations) -> Self {
@@ -760,8 +762,10 @@ impl ApplicationBuilder {
     /// dump from `database/schema` on disk.
     ///
     /// ```ignore
+    /// laravel::db::migrations!(fn migrations = "database/migrations");
+    ///
     /// laravel::Application::configure()
-    ///     .with_migrations(laravel::db::migrations!("database/migrations"))
+    ///     .with_migrations(migrations())
     ///     .with_schema(laravel::db::schema!("database/schema"));
     /// ```
     #[cfg(feature = "database")]
@@ -1261,9 +1265,16 @@ fn assemble(
         .expect("the application registers its schedule")
         .check(&shared)
         .map_err(StartupError::Schedule)?;
-    let (router, global_chain) = match crate::http::MiddlewareGroupInternals::fast_chain(&middleware.global) {
+    let global = middleware.global;
+    #[cfg(feature = "inertia")]
+    let global = if shared.config.app.env.is_local() && shared.config.inertia.devtools {
+        global.with(laravel_http::inertia::DevToolsRecorder::default())
+    } else {
+        global
+    };
+    let (router, global_chain) = match crate::http::MiddlewareGroupInternals::fast_chain(&global) {
         Some(chain) => (axum::Router::new().fallback_service(router), Some(chain)),
-        None => (middleware.global.apply_to_router(router), None),
+        None => (global.apply_to_router(router), None),
     };
     let kernel = Kernel {
         app: Arc::clone(&shared),

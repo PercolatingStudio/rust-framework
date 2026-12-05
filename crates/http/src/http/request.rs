@@ -135,15 +135,22 @@ impl BodyKind {
 
 #[derive(Debug, Clone)]
 enum Loaded {
-    Bytes(Bytes),
+    Bytes { bytes: Bytes, json_key_bytes: usize },
     Multipart { length: usize },
 }
 
 impl Loaded {
     const fn length(&self) -> usize {
         match self {
-            Self::Bytes(bytes) => bytes.len(),
+            Self::Bytes { bytes, .. } => bytes.len(),
             Self::Multipart { length } => *length,
+        }
+    }
+
+    const fn json_key_bytes(&self) -> usize {
+        match self {
+            Self::Bytes { json_key_bytes, .. } => *json_key_bytes,
+            Self::Multipart { .. } => 0,
         }
     }
 }
@@ -273,7 +280,7 @@ impl Request {
         let body = match self.loaded.take() {
             Some(loaded) => {
                 let replayed = match &loaded {
-                    Loaded::Bytes(bytes) => Body::from(bytes.clone()),
+                    Loaded::Bytes { bytes, .. } => Body::from(bytes.clone()),
                     Loaded::Multipart { .. } => Body::empty(),
                 };
                 self.parts.extensions.insert(LoadedInput {
@@ -329,11 +336,12 @@ impl Request {
     ///
     /// Fails with `413 Content Too Large` when the body is larger than its
     /// [`LimitBody`](crate::http::middleware::LimitBody), which defaults to 2 MB. It also fails
-    /// with `413` in three cases: a multipart form is larger than its
-    /// [`LimitUploads`](crate::http::middleware::LimitUploads), which defaults to 16 MB, the form's
-    /// text fields together are larger than the `LimitBody`, or the form has more fields or files
-    /// than the `server` config section allows. It fails with `400 Bad Request` when the body
-    /// can't be read or isn't valid for its content type.
+    /// with `413` when a JSON body's keys (each counted with its parent keys) add up to more than
+    /// ten times the `LimitBody`, when a multipart form is larger than its
+    /// [`LimitUploads`](crate::http::middleware::LimitUploads) (16 MB by default), when a
+    /// multipart form's text fields together are larger than the `LimitBody`, or when a form has
+    /// more fields or files than the `server` config section allows. It fails with `400 Bad
+    /// Request` when the body can't be read or isn't valid for its content type.
     pub async fn load_input(&mut self) -> Result<()> {
         let limit = self.max_body().unwrap_or(usize::MAX);
 
@@ -341,6 +349,11 @@ impl Request {
             // Global middleware may have read the body under a larger limit than the route's...
             if loaded.length() > limit {
                 return Err(limits::too_large(self.body_kind(), limit));
+            }
+            if let Some(max_keys) = limits::max_json_key_bytes(&self.parts.extensions)
+                && loaded.json_key_bytes() > max_keys
+            {
+                return Err(limits::json_keys_too_large(max_keys));
             }
             return Ok(());
         }
@@ -364,7 +377,7 @@ impl Request {
             return Ok(());
         }
 
-        let bytes = axum::body::to_bytes(body, limit).await.map_err(|error| {
+        let bytes = read_body(body, limit).await.map_err(|error| {
             if is_over_limit(&error) {
                 limits::too_large(kind, limit)
             } else {
@@ -373,10 +386,11 @@ impl Request {
         })?;
 
         let max_fields = config_of(&self.parts.extensions).server.max_input_vars;
-        let body = body_input(kind, &bytes, max_fields)?;
+        let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
+        let (body, json_key_bytes) = body_input(kind, &bytes, max_fields, max_key_bytes)?;
 
         self.merge_body_input(body);
-        self.loaded = Some(Loaded::Bytes(bytes));
+        self.loaded = Some(Loaded::Bytes { bytes, json_key_bytes });
         Ok(())
     }
 
@@ -748,7 +762,7 @@ impl Request {
     /// to disk rather than kept in memory.
     pub const fn content(&self) -> Option<&Bytes> {
         match &self.loaded {
-            Some(Loaded::Bytes(bytes)) => Some(bytes),
+            Some(Loaded::Bytes { bytes, .. }) => Some(bytes),
             Some(Loaded::Multipart { .. }) | None => None,
         }
     }
@@ -756,7 +770,7 @@ impl Request {
     /// The body as JSON, whatever its shape, with the request's input transforms applied to an object.
     pub(crate) fn json_body(&self) -> Result<InputValue> {
         let bytes = match &self.loaded {
-            Some(Loaded::Bytes(bytes)) => bytes,
+            Some(Loaded::Bytes { bytes, .. }) => bytes,
             Some(Loaded::Multipart { .. }) => {
                 return Err(crate::abort_with(
                     StatusCode::BAD_REQUEST,
@@ -770,7 +784,8 @@ impl Request {
             }
         };
 
-        let mut value = parse_json_body(bytes)?;
+        let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
+        let (mut value, _) = parse_json_body(bytes, max_key_bytes)?;
         if let (InputValue::Object(body), Some(transforms)) = (&mut value, Transforms::of(&self.parts.extensions)) {
             transforms.apply_input(body);
         }
@@ -826,24 +841,39 @@ impl<S: Send + Sync> FromRequest<S> for Request {
     }
 }
 
-fn body_input(kind: BodyKind, bytes: &[u8], max_fields: usize) -> Result<InputObject> {
+fn body_input(
+    kind: BodyKind,
+    bytes: &[u8],
+    max_fields: usize,
+    max_key_bytes: Option<usize>,
+) -> Result<(InputObject, usize)> {
     match kind {
-        BodyKind::Json if !bytes.is_empty() => match parse_json_body(bytes)? {
-            InputValue::Object(object) => Ok(object),
-            _ => Ok(InputObject::new()),
+        BodyKind::Json if !bytes.is_empty() => match parse_json_body(bytes, max_key_bytes)? {
+            (InputValue::Object(object), key_bytes) => Ok((object, key_bytes)),
+            (_, key_bytes) => Ok((InputObject::new(), key_bytes)),
         },
-        BodyKind::Form => input::parse_form_body(bytes, max_fields).map(input::from_json_map),
-        _ => Ok(InputObject::new()),
+        BodyKind::Form => input::parse_form_body(bytes, max_fields).map(|form| (input::from_json_map(form), 0)),
+        _ => Ok((InputObject::new(), 0)),
     }
 }
 
 /// Parses a JSON body into an [`InputValue`], keeping exact raw number text via `serde_json::value::RawValue`.
-fn parse_json_body(bytes: &[u8]) -> Result<InputValue> {
-    let invalid =
-        |error: &dyn fmt::Display| crate::abort_with(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {error}"));
-    let text = std::str::from_utf8(bytes).map_err(|error| invalid(&error))?;
-    let raw: &serde_json::value::RawValue = serde_json::from_str(text).map_err(|error| invalid(&error))?;
-    input::from_raw_json(raw).map_err(|error| invalid(&error))
+fn parse_json_body(bytes: &[u8], max_key_bytes: Option<usize>) -> Result<(InputValue, usize)> {
+    let text = std::str::from_utf8(bytes).map_err(|error| input::invalid_json(&error))?;
+    let raw: &serde_json::value::RawValue = serde_json::from_str(text).map_err(|error| input::invalid_json(&error))?;
+    input::from_raw_json(raw, max_key_bytes)
+}
+
+async fn read_body(body: Body, limit: usize) -> std::result::Result<Bytes, axum::Error> {
+    let mut body = http_body_util::Limited::new(body, limit);
+    let mut bytes = bytes::BytesMut::new();
+    while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
+        if let Ok(data) = frame.map_err(axum::Error::new)?.into_data() {
+            bytes.extend_from_slice(&data);
+        }
+    }
+
+    Ok(bytes.freeze())
 }
 
 pub(crate) fn is_over_limit(error: &(dyn StdError + 'static)) -> bool {
@@ -962,6 +992,8 @@ fn is_valid_host(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use rstest::rstest;
 
     use super::*;
@@ -1071,5 +1103,71 @@ mod tests {
 
         let error = request.load_input().await.unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    struct Read {
+        bytes: Vec<u8>,
+        held: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for Read {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for Read {
+        fn drop(&mut self) {
+            self.held.fetch_sub(self.bytes.capacity(), Ordering::SeqCst);
+        }
+    }
+
+    fn sent_a_byte_per_read(content_type: &str, body: String, most_held: &Arc<AtomicUsize>) -> Request {
+        let held = Arc::new(AtomicUsize::new(0));
+        let most_held = Arc::clone(most_held);
+        let reads = body.into_bytes().into_iter().map(move |byte| {
+            let mut bytes = Vec::with_capacity(8 * 1024);
+            bytes.push(byte);
+            let size = bytes.capacity();
+            most_held.fetch_max(held.fetch_add(size, Ordering::SeqCst) + size, Ordering::SeqCst);
+            let read = Read {
+                bytes,
+                held: Arc::clone(&held),
+            };
+            Ok::<_, std::convert::Infallible>(Bytes::from_owner(read).slice(..1))
+        });
+
+        Request::from_http(
+            http::Request::post("/")
+                .header("content-type", content_type)
+                .body(Body::from_stream(futures_util::stream::iter(reads)))
+                .unwrap(),
+        )
+    }
+
+    #[rstest]
+    #[case::form("application/x-www-form-urlencoded", format!("name={}", "x".repeat(4096)))]
+    #[case::multipart(
+        "multipart/form-data; boundary=b",
+        format!("--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{}\r\n--b--\r\n", "x".repeat(4096))
+    )]
+    #[tokio::test]
+    async fn a_body_sent_a_byte_at_a_time_holds_only_its_bytes(#[case] content_type: &str, #[case] body: String) {
+        let most_held = Arc::new(AtomicUsize::new(0));
+        let mut request = sent_a_byte_per_read(content_type, body, &most_held);
+
+        request.peek_field("_method").await;
+        request.load_input().await.unwrap();
+
+        assert_eq!(
+            request.input("name").and_then(InputValue::as_str).map(str::len),
+            Some(4096)
+        );
+        let most_held = most_held.load(Ordering::SeqCst);
+        assert!(
+            most_held < 1 << 20,
+            "4 KB sent a byte per read held {} MB of read buffers",
+            most_held >> 20
+        );
     }
 }
